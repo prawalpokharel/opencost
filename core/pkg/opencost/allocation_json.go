@@ -68,6 +68,8 @@ type AllocationJSON struct {
 	LoadBalancers                  LbAllocations                   `json:"lbAllocations"`
 	SharedCostBreakdown            *SharedCostBreakdowns           `json:"sharedCostBreakdown,omitempty"`
 	GPUAllocation                  *GPUAllocation                  `json:"gpuAllocation"`
+	CPUCoreHoursUsageObserved      *float64                        `json:"cpuCoreHoursUsageObserved"`
+	RAMByteHoursUsageObserved      *float64                        `json:"ramByteHoursUsageObserved"`
 }
 
 func (aj *AllocationJSON) BuildFromAllocation(a *Allocation) {
@@ -129,6 +131,8 @@ func (aj *AllocationJSON) BuildFromAllocation(a *Allocation) {
 	aj.LoadBalancers = a.LoadBalancers
 	aj.SharedCostBreakdown = &a.SharedCostBreakdown
 	aj.GPUAllocation = a.GPUAllocation
+	aj.CPUCoreHoursUsageObserved = formatFloat64ForResponse(a.CPUCoreHoursUsageObserved)
+	aj.RAMByteHoursUsageObserved = formatFloat64ForResponse(a.RAMByteHoursUsageObserved)
 }
 
 // formatFloat64ForResponse - take an existing float64, round it to 6 decimal places and return is possible, or return nil if invalid
