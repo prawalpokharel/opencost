@@ -253,6 +253,18 @@ func clampRatio(ratio float64) float64 {
 	return ratio
 }
 
+// retainUnobserved keeps the reservation cost for the share of a resource
+// that has no usage measurement and scales only the measured share. With full
+// coverage it returns util unchanged. With no coverage and no usage it returns
+// 1, so unknown usage is not billed as idle. Allocations that report usage but
+// carry no coverage data are treated as fully measured.
+func retainUnobserved(util, coverage, usage float64) float64 {
+	if coverage == 0 && usage > 0 {
+		coverage = 1
+	}
+	return clampRatio(util + (1 - coverage))
+}
+
 // extractAllocationResults extracts cost data from an AllocationSet.
 func (c *Collector) extractAllocationResults(as *opencost.AllocationSet, isAllocationCost bool) (map[string]*allocationResult, error) {
 	results := make(map[string]*allocationResult)
@@ -336,6 +348,7 @@ func (c *Collector) extractAllocationResults(as *opencost.AllocationSet, isAlloc
 			// CPUCoreRequestAverage and CPUCoreUsageAverage are plain float64 (not pointers).
 			if alloc.CPUCoreRequestAverage > 0 {
 				cpuUtil := clampRatio(alloc.CPUCoreUsageAverage / alloc.CPUCoreRequestAverage)
+				cpuUtil = retainUnobserved(cpuUtil, alloc.CPUUsageCoverage(), alloc.CPUCoreUsageAverage)
 				scaledCPUCost := alloc.CPUTotalCost() * cpuUtil
 				cost = cost - alloc.CPUTotalCost() + scaledCPUCost
 				log.Debugf("InferenceCost usage: CPU scaled model=%s ns=%s orig=$%.4f scaled=$%.4f util=%.1f%%",
@@ -346,6 +359,7 @@ func (c *Collector) extractAllocationResults(as *opencost.AllocationSet, isAlloc
 			// RAMBytesRequestAverage and RAMBytesUsageAverage are plain float64 (not pointers).
 			if alloc.RAMBytesRequestAverage > 0 {
 				ramUtil := clampRatio(alloc.RAMBytesUsageAverage / alloc.RAMBytesRequestAverage)
+				ramUtil = retainUnobserved(ramUtil, alloc.RAMUsageCoverage(), alloc.RAMBytesUsageAverage)
 				scaledRAMCost := alloc.RAMTotalCost() * ramUtil
 				cost = cost - alloc.RAMTotalCost() + scaledRAMCost
 				log.Debugf("InferenceCost usage: RAM scaled model=%s ns=%s orig=$%.4f scaled=$%.4f util=%.1f%%",
