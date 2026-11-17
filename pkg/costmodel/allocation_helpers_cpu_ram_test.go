@@ -258,11 +258,10 @@ func TestApplyCPUCoresRequested(t *testing.T) {
 }
 
 // TestApplyCPUCoresUsedAvg checks the recorded usage and the outlier guard.
-// Two cases are left out on purpose. A container with no row in the usage
-// result keeps a usage of 0, the same as a container measured at zero, and
-// whether the two should be told apart is open in #4179. Several rows for one
-// container, which the query returns after a pod restart, are covered for the
-// usage max helpers in #3756.
+// A container with no row in the usage result is covered by
+// TestApplyCPURAMHelpers_UsageObserved. Several rows for one container, which
+// the query returns after a pod restart, are left out: they are covered for
+// the usage max helpers in #3756.
 func TestApplyCPUCoresUsedAvg(t *testing.T) {
 	cases := map[string]struct {
 		usage     float64
@@ -460,5 +459,92 @@ func TestApplyCPURAMHelpers_RequestAndUsage(t *testing.T) {
 				t.Errorf("expected node node1, got %q", alloc.Properties.Node)
 			}
 		})
+	}
+}
+
+// TestApplyCPURAMHelpers_UsageObserved checks that the usage avg helpers
+// record whether a usage measurement was present, so that a container
+// measured at zero and a container with no usage row can be told apart, and
+// that the record survives aggregation to the pod.
+//
+// One pod that ran 24 hours with four containers, each allocated and
+// requesting 1 core and 1 GiB:
+//
+//	container  CPU usage row           RAM usage row
+//	busy       0.5 core                512 MiB
+//	idle       0 cores                 0 bytes
+//	missing    none                    none
+//	outlier    above CPU_SANITY_LIMIT  256 MiB
+func TestApplyCPURAMHelpers_UsageObserved(t *testing.T) {
+	containers := []string{"busy", "idle", "missing", "outlier"}
+	podMap := map[podKey]*pod{podKey1: newCPURAMTestPod(podKey1, 24*time.Hour)}
+	all := func(value float64) []*source.ContainerMetricResult {
+		var results []*source.ContainerMetricResult
+		for _, container := range containers {
+			results = append(results, cpuRAMTestResult(container, value))
+		}
+		return results
+	}
+
+	applyCPUCoresAllocated(podMap, all(1), nil)
+	applyCPUCoresRequested(podMap, all(1), nil)
+	applyCPUCoresUsedAvg(podMap, []*source.CPUUsageAvgResult{
+		cpuRAMTestResult("busy", 0.5),
+		cpuRAMTestResult("idle", 0),
+		cpuRAMTestResult("outlier", CPU_SANITY_LIMIT+1),
+	}, nil)
+	applyRAMBytesAllocated(podMap, all(1*Gi), nil)
+	applyRAMBytesRequested(podMap, all(1*Gi), nil)
+	applyRAMBytesUsedAvg(podMap, []*source.RAMUsageAvgResult{
+		cpuRAMTestResult("busy", 512*Mi),
+		cpuRAMTestResult("idle", 0),
+		cpuRAMTestResult("outlier", 256*Mi),
+	}, nil)
+
+	cases := map[string]struct {
+		cpuUsage, cpuCoverage float64
+		ramUsage, ramCoverage float64
+	}{
+		"busy":    {cpuUsage: 0.5, cpuCoverage: 1, ramUsage: 512 * Mi, ramCoverage: 1},
+		"idle":    {cpuUsage: 0, cpuCoverage: 1, ramUsage: 0, ramCoverage: 1},
+		"missing": {cpuUsage: 0, cpuCoverage: 0, ramUsage: 0, ramCoverage: 0},
+		// A dropped outlier is not a measurement.
+		"outlier": {cpuUsage: 0, cpuCoverage: 0, ramUsage: 256 * Mi, ramCoverage: 1},
+	}
+
+	allocs := podMap[podKey1].Allocations
+	for container, want := range cases {
+		t.Run(container, func(t *testing.T) {
+			alloc := allocs[container]
+			if alloc == nil {
+				t.Fatalf("expected allocation for %s", container)
+			}
+			assertCPURAMFloat(t, "CPUCoreUsageAverage", alloc.CPUCoreUsageAverage, want.cpuUsage)
+			assertCPURAMFloat(t, "CPUUsageCoverage", alloc.CPUUsageCoverage(), want.cpuCoverage)
+			assertCPURAMFloat(t, "RAMBytesUsageAverage", alloc.RAMBytesUsageAverage, want.ramUsage)
+			assertCPURAMFloat(t, "RAMUsageCoverage", alloc.RAMUsageCoverage(), want.ramCoverage)
+		})
+	}
+
+	// The pod reports the usage that was measured, 0.5 of 4 requested cores,
+	// and that the figure describes half of its core-hours (busy and idle)
+	// and three quarters of its byte-hours (busy, idle and outlier).
+	as := opencost.NewAllocationSet(windowStart, windowEnd)
+	for _, container := range containers {
+		if err := as.Set(allocs[container]); err != nil {
+			t.Fatalf("unexpected error building AllocationSet: %s", err)
+		}
+	}
+	if err := as.AggregateBy([]string{opencost.AllocationPodProp}, nil); err != nil {
+		t.Fatalf("unexpected error aggregating by pod: %s", err)
+	}
+	if len(as.Allocations) != 1 {
+		t.Fatalf("expected 1 pod allocation, got %d", len(as.Allocations))
+	}
+	for _, podAlloc := range as.Allocations {
+		assertCPURAMFloat(t, "pod CPUCoreUsageAverage", podAlloc.CPUCoreUsageAverage, 0.5)
+		assertCPURAMFloat(t, "pod CPUCoreRequestAverage", podAlloc.CPUCoreRequestAverage, 4)
+		assertCPURAMFloat(t, "pod CPUUsageCoverage", podAlloc.CPUUsageCoverage(), 0.5)
+		assertCPURAMFloat(t, "pod RAMUsageCoverage", podAlloc.RAMUsageCoverage(), 0.75)
 	}
 }

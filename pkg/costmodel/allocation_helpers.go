@@ -369,6 +369,12 @@ func applyCPUCoresUsedAvg(podMap map[podKey]*pod, resCPUCoresUsedAvg []*source.C
 			if res.Data[0].Value > CPU_SANITY_LIMIT {
 				log.Infof("[WARNING] Very large cpu USAGE, dropping outlier")
 				thisPod.Allocations[container].CPUCoreUsageAverage = 0.0
+			} else {
+				// A usage measurement exists for this container, so all of
+				// its core-hours count as observed. CPUCoreHours is final
+				// here: applyCPUCoresAllocated and applyCPUCoresRequested
+				// run first. A dropped outlier is not a measurement.
+				thisPod.Allocations[container].CPUCoreHoursUsageObserved = thisPod.Allocations[container].CPUCoreHours
 			}
 
 			node := res.Node
@@ -619,6 +625,9 @@ func applyRAMBytesUsedAvg(podMap map[podKey]*pod, resRAMBytesUsedAvg []*source.R
 			}
 
 			thisPod.Allocations[container].RAMBytesUsageAverage = res.Data[0].Value
+			// See applyCPUCoresUsedAvg. RAMByteHours is final here because
+			// applyRAMBytesAllocated and applyRAMBytesRequested run first.
+			thisPod.Allocations[container].RAMByteHoursUsageObserved = thisPod.Allocations[container].RAMByteHours
 
 			node := res.Node
 			if node == "" {

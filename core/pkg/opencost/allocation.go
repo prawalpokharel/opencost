@@ -109,6 +109,15 @@ type Allocation struct {
 	// NAT Gateway Costs
 	NetworkNatGatewayEgressCost  float64 `json:"networkNatGatewayEgressCost"`  //@bingen:field[version=25]
 	NetworkNatGatewayIngressCost float64 `json:"networkNatGatewayIngressCost"` //@bingen:field[version=25]
+	// CPUCoreHoursUsageObserved and RAMByteHoursUsageObserved are the parts of
+	// CPUCoreHours and RAMByteHours that belong to containers for which a
+	// usage measurement was present. CPUCoreUsageAverage and
+	// RAMBytesUsageAverage are plain floats, so a container with no usage
+	// series and a container measured at zero both report 0. These fields
+	// keep the two apart, and because they are cumulative they stay correct
+	// when Allocations are summed. See CPUUsageCoverage and RAMUsageCoverage.
+	CPUCoreHoursUsageObserved float64 `json:"cpuCoreHoursUsageObserved"` //@bingen:field[ignore]
+	RAMByteHoursUsageObserved float64 `json:"ramByteHoursUsageObserved"` //@bingen:field[ignore]
 }
 
 type GPUAllocation struct {
@@ -796,6 +805,8 @@ func (a *Allocation) Clone() *Allocation {
 		GPUAllocation:                  a.GPUAllocation.Clone(),
 		CPUCoreLimitAverage:            a.CPUCoreLimitAverage,
 		RAMBytesLimitAverage:           a.RAMBytesLimitAverage,
+		CPUCoreHoursUsageObserved:      a.CPUCoreHoursUsageObserved,
+		RAMByteHoursUsageObserved:      a.RAMByteHoursUsageObserved,
 	}
 }
 
@@ -830,6 +841,12 @@ func (a *Allocation) Equal(that *Allocation) bool {
 		return false
 	}
 	if !util.IsApproximately(a.CPUCostIdle, that.CPUCostIdle) {
+		return false
+	}
+	if !util.IsApproximately(a.CPUCoreHoursUsageObserved, that.CPUCoreHoursUsageObserved) {
+		return false
+	}
+	if !util.IsApproximately(a.RAMByteHoursUsageObserved, that.RAMByteHoursUsageObserved) {
 		return false
 	}
 	if !util.IsApproximately(a.CPUCostAdjustment, that.CPUCostAdjustment) {
@@ -1061,6 +1078,38 @@ func (a *Allocation) RAMEfficiency() float64 {
 	}
 
 	return 1.0
+}
+
+// CPUUsageCoverage is the fraction of CPUCoreHours for which a CPU usage
+// measurement was present, in [0, 1]. A value of 0 with CPUCoreUsageAverage
+// of 0 means usage is unknown, not idle. A value below 1 means
+// CPUCoreUsageAverage counts the unobserved part as zero usage. Allocations
+// with no CPUCoreHours, and Allocations built without usage observation data,
+// report 0.
+func (a *Allocation) CPUUsageCoverage() float64 {
+	if a == nil {
+		return 0.0
+	}
+	return usageCoverage(a.CPUCoreHoursUsageObserved, a.CPUCoreHours)
+}
+
+// RAMUsageCoverage is the fraction of RAMByteHours for which a RAM usage
+// measurement was present, in [0, 1]. See CPUUsageCoverage.
+func (a *Allocation) RAMUsageCoverage() float64 {
+	if a == nil {
+		return 0.0
+	}
+	return usageCoverage(a.RAMByteHoursUsageObserved, a.RAMByteHours)
+}
+
+func usageCoverage(observed, total float64) float64 {
+	if total <= 0 || observed <= 0 || math.IsNaN(observed) || math.IsNaN(total) {
+		return 0.0
+	}
+	if observed >= total {
+		return 1.0
+	}
+	return observed / total
 }
 
 // GPUEfficiency is the ratio of usage to request. Note that, without the NVIDIA
@@ -1423,6 +1472,8 @@ func (a *Allocation) add(that *Allocation) {
 	a.CPUCoreHours += that.CPUCoreHours
 	a.GPUHours += that.GPUHours
 	a.RAMByteHours += that.RAMByteHours
+	a.CPUCoreHoursUsageObserved += that.CPUCoreHoursUsageObserved
+	a.RAMByteHoursUsageObserved += that.RAMByteHoursUsageObserved
 	a.NetworkTransferBytes += that.NetworkTransferBytes
 	a.NetworkReceiveBytes += that.NetworkReceiveBytes
 
@@ -1925,9 +1976,21 @@ func (as *AllocationSet) AggregateBy(aggregateBy []string, options *AllocationAg
 					continue
 				}
 
+				cpuCoreHours, ramByteHours := alloc.CPUCoreHours, alloc.RAMByteHours
+
 				alloc.CPUCoreHours += idleAlloc.CPUCoreHours * idleCoefficients[idleId][alloc.Name]["cpu"]
 				alloc.GPUHours += idleAlloc.GPUHours * idleCoefficients[idleId][alloc.Name]["gpu"]
 				alloc.RAMByteHours += idleAlloc.RAMByteHours * idleCoefficients[idleId][alloc.Name]["ram"]
+
+				// The shared idle hours take on the allocation's own usage
+				// coverage, so that CPUUsageCoverage and RAMUsageCoverage are
+				// the same with and without idle sharing.
+				if cpuCoreHours > 0 {
+					alloc.CPUCoreHoursUsageObserved *= alloc.CPUCoreHours / cpuCoreHours
+				}
+				if ramByteHours > 0 {
+					alloc.RAMByteHoursUsageObserved *= alloc.RAMByteHours / ramByteHours
+				}
 
 				idleCPUCost := idleAlloc.CPUCost * idleCoefficients[idleId][alloc.Name]["cpu"]
 				idleGPUCost := idleAlloc.GPUCost * idleCoefficients[idleId][alloc.Name]["gpu"]
@@ -2734,6 +2797,14 @@ func (a *Allocation) SanitizeNaN() {
 	if math.IsNaN(a.CPUCostIdle) {
 		log.DedupedWarningf(5, "Allocation: Unexpected NaN found for CPUCostIdle: name:%s, window:%s, properties:%s", a.Name, a.Window.String(), a.Properties.String())
 		a.CPUCostIdle = 0
+	}
+	if math.IsNaN(a.CPUCoreHoursUsageObserved) {
+		log.DedupedWarningf(5, "Allocation: Unexpected NaN found for CPUCoreHoursUsageObserved: name:%s, window:%s, properties:%s", a.Name, a.Window.String(), a.Properties.String())
+		a.CPUCoreHoursUsageObserved = 0
+	}
+	if math.IsNaN(a.RAMByteHoursUsageObserved) {
+		log.DedupedWarningf(5, "Allocation: Unexpected NaN found for RAMByteHoursUsageObserved: name:%s, window:%s, properties:%s", a.Name, a.Window.String(), a.Properties.String())
+		a.RAMByteHoursUsageObserved = 0
 	}
 	if math.IsNaN(a.CPUCoreRequestAverage) {
 		log.DedupedWarningf(5, "Allocation: Unexpected NaN found for CPUCoreRequestAverage: name:%s, window:%s, properties:%s", a.Name, a.Window.String(), a.Properties.String())
